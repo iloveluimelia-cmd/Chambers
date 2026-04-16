@@ -1,0 +1,552 @@
+import { useState, useCallback } from "react";
+import {
+  analyzeWords,
+  detectClashes,
+  getTransitionLabel,
+  type WordAnalysis,
+  type Clash,
+} from "@/lib/phonology";
+import { CHAMBERS, getChamberById, scoreAgainstChamber, type Chamber } from "@/lib/chambers";
+
+const DEFAULT_SENTENCE = "The breath of every river echoes on our open air";
+
+function getSyllableBadgeColor(type: string): string {
+  switch (type) {
+    case "V":   return "bg-emerald-100 text-emerald-800 border-emerald-200";
+    case "CV":  return "bg-sky-100 text-sky-800 border-sky-200";
+    case "VC":  return "bg-violet-100 text-violet-800 border-violet-200";
+    case "CVC": return "bg-amber-100 text-amber-800 border-amber-200";
+    case "RC":  return "bg-rose-100 text-rose-800 border-rose-200";
+    case "CC":  return "bg-orange-100 text-orange-800 border-orange-200";
+    default:    return "bg-gray-100 text-gray-700 border-gray-200";
+  }
+}
+
+function getTransitionColor(isClash: boolean): string {
+  return isClash ? "text-rose-400 font-bold" : "text-slate-500";
+}
+
+function computeScore(analyses: WordAnalysis[], clashes: Clash[]) {
+  const total = Math.max(analyses.length - 1, 0);
+  const clashing = clashes.length;
+  const smooth = total - clashing;
+  const pct = total === 0 ? 100 : Math.round((smooth / total) * 100);
+  return { total, smooth, clashing, pct };
+}
+
+function scoreLabel(pct: number): string {
+  if (pct === 100) return "Perfect flow";
+  if (pct >= 85) return "Strong flow";
+  if (pct >= 65) return "Good flow";
+  if (pct >= 45) return "Mixed flow";
+  return "Heavy clashing";
+}
+
+function scoreRingColor(pct: number): string {
+  if (pct >= 85) return "#10b981";
+  if (pct >= 65) return "#f59e0b";
+  return "#f43f5e";
+}
+
+function scoreTextColor(pct: number): string {
+  if (pct >= 85) return "text-emerald-400";
+  if (pct >= 65) return "text-amber-400";
+  return "text-rose-400";
+}
+
+const SMOOTH_ALTERNATIVES: Record<string, string[]> = {
+  river: ["stream", "brook", "current", "water"],
+  every: ["each", "all"],
+  ever: ["once", "always"],
+  runs: ["flows", "moves", "glides"],
+  roars: ["calls", "sings", "sounds"],
+  right: ["correct", "true", "just"],
+  road: ["path", "way", "lane"],
+  rush: ["surge", "flow", "sweep"],
+  rise: ["ascend", "climb", "lift"],
+  rain: ["dew", "mist", "shower"],
+  rest: ["pause", "wait", "stay"],
+  run: ["flow", "move", "pass"],
+  stream: ["current", "flow", "tide"],
+  still: ["calm", "quiet", "hushed"],
+};
+
+function findBestAlternative(
+  word: string,
+  prevAnalysis: WordAnalysis,
+  nextAnalysis: WordAnalysis | undefined
+): string | undefined {
+  const alts = SMOOTH_ALTERNATIVES[word.toLowerCase()];
+  if (!alts || alts.length === 0) return undefined;
+  for (const alt of alts) {
+    const altAnalysis = analyzeWords(alt)[0];
+    if (!altAnalysis) continue;
+    const prevOk = !prevAnalysis.finalIsConsonant || altAnalysis.initialIsVowel;
+    if (!nextAnalysis) { if (prevOk) return alt; continue; }
+    const nextOk = !altAnalysis.finalIsConsonant || nextAnalysis.initialIsVowel;
+    if (prevOk && nextOk) return alt;
+    if (prevOk) return alt;
+  }
+  return alts[0];
+}
+
+function buildRewriteSuggestion(analyses: WordAnalysis[], clashes: Clash[]) {
+  if (clashes.length === 0) return null;
+  const wordMap: Record<number, string> = {};
+  const changes: Array<{ from: string; to: string; reason: string }> = [];
+  for (const clash of clashes) {
+    const nextIdx = clash.wordIndex + 1;
+    if (wordMap[nextIdx] !== undefined) continue;
+    const nextWord = analyses[nextIdx]?.cleanWord ?? "";
+    const replacement = findBestAlternative(nextWord, analyses[clash.wordIndex], analyses[nextIdx + 1]);
+    if (replacement) {
+      wordMap[nextIdx] = replacement;
+      changes.push({
+        from: nextWord,
+        to: replacement,
+        reason: `"${nextWord}" → "${replacement}" — removes repeated '${analyses[nextIdx]?.initialSound}' start`,
+      });
+    }
+  }
+  if (Object.keys(wordMap).length === 0) return null;
+  const newWords = analyses.map((a, i) => wordMap[i] ?? a.word);
+  const newSentence = newWords.join(" ");
+  const newAnalyses = analyzeWords(newSentence);
+  const newClashes = detectClashes(newAnalyses);
+  return { text: newSentence, changes, newClashes };
+}
+
+export default function PhonologyAnalyzer() {
+  const [sentence, setSentence] = useState(DEFAULT_SENTENCE);
+  const [inputValue, setInputValue] = useState(DEFAULT_SENTENCE);
+  const [selectedChamber, setSelectedChamber] = useState<number | null>(null);
+  const [hasAnalyzed, setHasAnalyzed] = useState(true);
+
+  const analyses = analyzeWords(sentence);
+  const clashes = detectClashes(analyses);
+  const clashWordIndices = new Set(clashes.flatMap((c) => [c.wordIndex, c.wordIndex + 1]));
+  const chamber = selectedChamber !== null ? getChamberById(selectedChamber) ?? null : null;
+
+  const { total, smooth, clashing, pct } = computeScore(analyses, clashes);
+  const circumference = 2 * Math.PI * 44;
+  const dashOffset = hasAnalyzed ? circumference * (1 - pct / 100) : circumference;
+  const ringColor = hasAnalyzed ? scoreRingColor(pct) : "#334155";
+
+  const wordStrings = analyses.map((a) => a.cleanWord);
+  const chamberScore = chamber ? scoreAgainstChamber(wordStrings, chamber) : null;
+
+  const handleAnalyze = useCallback(() => {
+    setSentence(inputValue.trim() || DEFAULT_SENTENCE);
+    setHasAnalyzed(true);
+  }, [inputValue]);
+
+  const handleApplyRewrite = useCallback((text: string) => {
+    setSentence(text);
+    setInputValue(text);
+  }, []);
+
+  const suggestion = buildRewriteSuggestion(analyses, clashes);
+  const origPct = pct;
+  const newPct = suggestion
+    ? computeScore(analyzeWords(suggestion.text), suggestion.newClashes).pct
+    : 0;
+
+  return (
+    <div className="min-h-screen bg-slate-950 font-sans">
+
+      {/* ── HERO HEADER ── */}
+      <div
+        className="relative overflow-hidden"
+        style={{
+          background: chamber
+            ? `linear-gradient(135deg, #0f172a 0%, ${chamber.color}22 100%)`
+            : "linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)",
+        }}
+      >
+        {/* Subtle grid overlay */}
+        <div
+          className="absolute inset-0 opacity-5"
+          style={{
+            backgroundImage: "radial-gradient(circle, #ffffff 1px, transparent 1px)",
+            backgroundSize: "32px 32px",
+          }}
+        />
+
+        <div className="relative max-w-3xl mx-auto px-4 pt-10 pb-8">
+          {/* App title */}
+          <div className="mb-8">
+            <h1 className="text-3xl font-bold text-white tracking-tight">
+              Phonology Analyzer
+            </h1>
+            <p className="mt-1 text-sm text-slate-400">
+              Syllable flow · Energetic clashes · Chamber resonance
+            </p>
+          </div>
+
+          {/* Score ring — center stage */}
+          <div className="flex items-center gap-8">
+            <div className="relative w-28 h-28 flex-shrink-0">
+              <svg className="w-28 h-28 -rotate-90" viewBox="0 0 100 100">
+                <circle cx="50" cy="50" r="44" fill="none" stroke="#1e293b" strokeWidth="6" />
+                <circle
+                  cx="50" cy="50" r="44"
+                  fill="none"
+                  strokeWidth="6"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={dashOffset}
+                  strokeLinecap="round"
+                  stroke={ringColor}
+                  style={{ transition: "stroke-dashoffset 0.8s cubic-bezier(0.4,0,0.2,1), stroke 0.4s ease" }}
+                />
+              </svg>
+              <div className="absolute inset-0 flex flex-col items-center justify-center">
+                <span
+                  className="text-2xl font-bold"
+                  style={{ color: hasAnalyzed ? ringColor : "#475569" }}
+                >
+                  {hasAnalyzed ? `${pct}%` : "--"}
+                </span>
+                <span className="text-[9px] text-slate-500 font-medium uppercase tracking-wide mt-0.5">
+                  flow
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1">
+              {hasAnalyzed ? (
+                <>
+                  <div
+                    className="text-xl font-bold"
+                    style={{ color: ringColor }}
+                  >
+                    {scoreLabel(pct)}
+                  </div>
+                  <div className="mt-2 space-y-1">
+                    <div className="flex items-center gap-2 text-sm">
+                      <span className="text-emerald-400 font-semibold">{smooth}</span>
+                      <span className="text-slate-500">smooth transitions</span>
+                    </div>
+                    {clashing > 0 && (
+                      <div className="flex items-center gap-2 text-sm">
+                        <span className="text-rose-400 font-semibold">{clashing}</span>
+                        <span className="text-slate-500">
+                          clash{clashing > 1 ? "es" : ""} detected
+                        </span>
+                      </div>
+                    )}
+                    {clashing === 0 && (
+                      <div className="text-sm text-emerald-400 font-medium">
+                        No clashes — flows cleanly
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Chamber resonance bar inside hero */}
+                  {chamberScore && chamberScore.total > 0 && (
+                    <div className="mt-3 pt-3 border-t border-slate-700">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs text-slate-400 font-medium">
+                          {chamber?.name} resonance
+                        </span>
+                        <span
+                          className="text-xs font-bold"
+                          style={{ color: chamber?.color }}
+                        >
+                          {chamberScore.pct}%
+                        </span>
+                      </div>
+                      <div className="w-full bg-slate-800 rounded-full h-1.5">
+                        <div
+                          className="h-1.5 rounded-full transition-all duration-700"
+                          style={{ width: `${chamberScore.pct}%`, backgroundColor: chamber?.color }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="text-slate-500 text-sm">
+                  Paste a passage and press Analyze to see your flow score.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* ── MAIN CONTENT ── */}
+      <div className="max-w-3xl mx-auto px-4 py-6 space-y-5">
+
+        {/* Chamber selector */}
+        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-300">Energy Chamber</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Select the center this passage belongs to. The tool will show how your vocabulary resonates with it.
+            </p>
+          </div>
+          <div className="grid grid-cols-7 gap-2">
+            {CHAMBERS.map((ch) => {
+              const isSelected = selectedChamber === ch.id;
+              return (
+                <button
+                  key={ch.id}
+                  onClick={() => setSelectedChamber(isSelected ? null : ch.id)}
+                  className="flex flex-col items-center gap-1.5 py-3 px-1 rounded-xl border transition-all"
+                  style={{
+                    backgroundColor: isSelected ? `${ch.color}18` : "transparent",
+                    borderColor: isSelected ? ch.color : "#1e293b",
+                  }}
+                >
+                  <div
+                    className="w-5 h-5 rounded-full shadow-lg"
+                    style={{
+                      backgroundColor: ch.color,
+                      boxShadow: isSelected ? `0 0 10px ${ch.color}88` : "none",
+                    }}
+                  />
+                  <span
+                    className="text-[10px] font-semibold leading-tight text-center"
+                    style={{ color: isSelected ? ch.color : "#64748b" }}
+                  >
+                    {ch.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {selectedChamber !== null && (
+            <div
+              className="rounded-xl px-4 py-3 border text-xs"
+              style={{
+                backgroundColor: `${chamber?.color}10`,
+                borderColor: `${chamber?.color}40`,
+              }}
+            >
+              <div className="font-semibold mb-0.5" style={{ color: chamber?.color }}>
+                {chamber?.element} · {chamber?.theme}
+              </div>
+              <p className="text-slate-400 leading-relaxed">{chamber?.flowNote}</p>
+
+              {chamberScore && chamberScore.matchedWords.length > 0 && (
+                <div className="flex flex-wrap gap-1 mt-2 pt-2 border-t border-slate-800">
+                  {chamberScore.matchedWords.map((w, i) => (
+                    <span
+                      key={i}
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold border"
+                      style={{
+                        color: chamber?.color,
+                        borderColor: `${chamber?.color}40`,
+                        backgroundColor: `${chamber?.color}15`,
+                      }}
+                    >
+                      {w}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Input */}
+        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+          <label className="block text-sm font-medium text-slate-300">
+            Enter a sentence or paragraph
+          </label>
+          <textarea
+            className="w-full rounded-xl border border-slate-700 bg-slate-800 px-4 py-3 text-sm text-slate-100 placeholder-slate-500 resize-y focus:outline-none focus:ring-2 focus:ring-slate-500 transition"
+            rows={6}
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && e.ctrlKey) {
+                e.preventDefault();
+                handleAnalyze();
+              }
+            }}
+            placeholder="Paste a sentence or a full paragraph. Press Ctrl+Enter or click Analyze…"
+          />
+          <button
+            onClick={handleAnalyze}
+            className="px-6 py-2.5 rounded-xl text-sm font-semibold text-white transition-all"
+            style={{
+              background: chamber
+                ? `linear-gradient(135deg, ${chamber.color}, ${chamber.color}bb)`
+                : "linear-gradient(135deg, #6366f1, #8b5cf6)",
+              boxShadow: chamber ? `0 4px 14px ${chamber.color}44` : "0 4px 14px #6366f144",
+            }}
+          >
+            Analyze
+          </button>
+        </div>
+
+        {/* Syllable structure */}
+        {analyses.length > 0 && (
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+            <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">
+              Syllable Structure
+            </h2>
+            <div className="flex flex-wrap gap-1.5 items-center">
+              {analyses.map((analysis, i) => {
+                const badgeClass = getSyllableBadgeColor(analysis.syllableType);
+                const transition = analyses[i + 1] ? getTransitionLabel(analysis, analyses[i + 1]) : null;
+                const isClash = clashWordIndices.has(i);
+                return (
+                  <div key={i} className="flex items-center gap-1">
+                    <div
+                      className={`flex flex-col items-center gap-1 px-2.5 py-2 rounded-xl border transition-all ${
+                        isClash
+                          ? "bg-rose-950 border-rose-800 shadow-lg shadow-rose-950"
+                          : "bg-slate-800 border-slate-700"
+                      }`}
+                    >
+                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badgeClass}`}>
+                        {analysis.syllableType}
+                      </span>
+                      <span className="text-sm font-medium text-slate-100 whitespace-nowrap">
+                        {analysis.word}
+                      </span>
+                    </div>
+                    {transition && (
+                      <span
+                        className={`text-xs shrink-0 px-0.5 ${getTransitionColor(transition.isClash)}`}
+                        title={transition.isClash ? "Clash" : "Smooth"}
+                      >
+                        {transition.label}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap gap-3 pt-3 border-t border-slate-800">
+              {[
+                { type: "V", label: "Vowel ending" },
+                { type: "CV", label: "Consonant→Vowel" },
+                { type: "VC", label: "Vowel→Consonant" },
+                { type: "RC", label: "Resonant Consonant" },
+                { type: "CVC", label: "C+V+C" },
+              ].map(({ type, label }) => (
+                <div key={type} className="flex items-center gap-1.5">
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${getSyllableBadgeColor(type)}`}>
+                    {type}
+                  </span>
+                  <span className="text-xs text-slate-500">{label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Clashes */}
+        {clashes.length > 0 && (
+          <div className="space-y-3">
+            <h2 className="text-xs font-semibold text-rose-400 uppercase tracking-widest flex items-center gap-2">
+              <span>⚡</span> Energetic Sinkholes
+            </h2>
+            {clashes.map((clash, i) => (
+              <div key={i} className="rounded-xl border border-rose-900 bg-rose-950 p-4">
+                <div className="flex items-start gap-3">
+                  <span className="mt-0.5 flex-shrink-0 text-rose-500 text-lg">⚡</span>
+                  <div>
+                    <div className="flex items-center gap-2 mb-1">
+                      <span className="text-xs font-bold text-rose-400 uppercase tracking-wide">
+                        {clash.type === "RC" ? "Resonant Clash" : "Consonant Cluster"}
+                      </span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-900 text-rose-300 border border-rose-800">
+                        {clash.type === "consonant-mismatch" ? "C→C" : clash.type}
+                      </span>
+                    </div>
+                    <p className="text-sm text-rose-200">{clash.description}</p>
+                    <p className="mt-1 text-xs text-rose-400 font-medium">
+                      Consider replacing &quot;{clash.nextWord}&quot;
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Clean pass */}
+        {clashes.length === 0 && analyses.length > 1 && (
+          <div className="rounded-2xl border border-emerald-900 bg-emerald-950 p-5 text-center">
+            <p className="text-sm font-medium text-emerald-400">
+              No phonological clashes detected — this passage flows cleanly.
+            </p>
+          </div>
+        )}
+
+        {/* Rewrite suggestion */}
+        {clashes.length > 0 && suggestion && (
+          <div className="rounded-2xl bg-slate-900 border border-slate-700 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-300">Rewrite Suggestion</h3>
+              <div className="flex items-center gap-2 text-xs">
+                <span
+                  className="font-semibold"
+                  style={{ color: scoreRingColor(origPct) }}
+                >
+                  {origPct}%
+                </span>
+                <span className="text-slate-600">→</span>
+                <span
+                  className="font-semibold"
+                  style={{ color: scoreRingColor(newPct) }}
+                >
+                  {newPct}%
+                </span>
+                {newPct > origPct && (
+                  <span className="text-emerald-400 font-semibold">+{newPct - origPct}</span>
+                )}
+              </div>
+            </div>
+            <div className="p-5 space-y-4">
+              <div>
+                <p className="text-[10px] text-slate-500 font-semibold uppercase tracking-widest mb-1">Original</p>
+                <p className="text-sm text-slate-500 line-through">&quot;{sentence}&quot;</p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500 font-semibold uppercase tracking-widest mb-1">Suggested</p>
+                <p className="text-base font-medium text-slate-100">&quot;{suggestion.text}&quot;</p>
+              </div>
+              {suggestion.newClashes.length > 0 && (
+                <div className="rounded-xl bg-amber-950 border border-amber-800 px-4 py-3">
+                  <p className="text-xs font-semibold text-amber-400 mb-1">
+                    ⚠ Still has {suggestion.newClashes.length} clash{suggestion.newClashes.length > 1 ? "es" : ""}
+                  </p>
+                  {suggestion.newClashes.map((c, i) => (
+                    <p key={i} className="text-xs text-amber-500">{c.description}</p>
+                  ))}
+                </div>
+              )}
+              {suggestion.changes.length > 0 && (
+                <ul className="space-y-1">
+                  {suggestion.changes.map((c, i) => (
+                    <li key={i} className="flex items-center gap-2 text-xs text-slate-400">
+                      <span className="text-emerald-500 shrink-0">→</span>
+                      {c.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <button
+                onClick={() => handleApplyRewrite(suggestion.text)}
+                className="w-full py-2.5 rounded-xl text-sm font-semibold text-white transition-all"
+                style={{
+                  background: "linear-gradient(135deg, #10b981, #059669)",
+                  boxShadow: "0 4px 14px #10b98144",
+                }}
+              >
+                Apply rewrite
+              </button>
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
